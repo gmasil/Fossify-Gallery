@@ -35,12 +35,15 @@ class AnimatedImageConverter(private val applicationContext: Context) {
         private const val VIDEO_OUTPUT_HEIGHT = 720
         private const val VIDEO_OUTPUT_BITRATE = 2_000_000L
         private const val AUDIO_OUTPUT_BITRATE = 128_000L
+        private val VIDEO_FILE_EXTENSIONS = setOf("mp4", "webm")
         // Account for container overhead and encoder bitrate variance.
         private const val VIDEO_OUTPUT_SIZE_MARGIN = 1.05
     }
 
     private val converterCacheDir: File
         get() = applicationContext.cacheDir.resolve("converter")
+
+    private val media3VideoTranscoder = Media3VideoTranscoder(applicationContext)
 
     fun handleMediaForSharing(filePath: String, converterProgress: ConverterProgress?): File {
         val extension = filePath.fileExtension()
@@ -109,15 +112,32 @@ class AnimatedImageConverter(private val applicationContext: Context) {
 
         val reduced = withWorkspace { workspace ->
             val outputFile = workspace.resolve("output.mp4")
-            val scaleFilter = "scale=iw:'min($VIDEO_OUTPUT_HEIGHT,ih)':" +
-                "force_original_aspect_ratio=decrease:force_divisible_by=2"
-            val command = "-i ${quote(filePath)} -vf \"$scaleFilter\" " +
-                "-c:v h264_mediacodec -b:v ${VIDEO_OUTPUT_BITRATE / 1000}k " +
-                "-c:a aac -b:a ${AUDIO_OUTPUT_BITRATE / 1000}k ${quote(outputFile.absolutePath)}"
-            Log.i(NAME, "ffmpeg $command")
-            val totalFrames = if (converterProgress == null) 0 else getTotalFrames(filePath)
-            if (!runFfmpeg(command, totalFrames, converterProgress, "Converting", outputFile)) {
-                return@withWorkspace false
+            val outputHeight = videoInfo?.height
+                ?.coerceAtLeast(2L)
+                ?.coerceAtMost(VIDEO_OUTPUT_HEIGHT.toLong())
+                ?.toInt()
+                ?: VIDEO_OUTPUT_HEIGHT
+            if (!media3VideoTranscoder.transcode(
+                    inputFile = sourceFile,
+                    outputFile = outputFile,
+                    outputHeight = outputHeight,
+                    videoBitrate = VIDEO_OUTPUT_BITRATE.toInt(),
+                    audioBitrate = AUDIO_OUTPUT_BITRATE.toInt(),
+                    converterProgress = converterProgress
+                )
+            ) {
+                Log.w(NAME, "Media3 reduction failed; retrying with FFmpeg")
+                outputFile.delete()
+                val scaleFilter = "scale=iw:'min($VIDEO_OUTPUT_HEIGHT,ih)':" +
+                    "force_original_aspect_ratio=decrease:force_divisible_by=2"
+                val command = "${videoDecodeOptions(filePath)}-i ${quote(filePath)} -vf \"$scaleFilter\" " +
+                    "-c:v h264_mediacodec -b:v ${VIDEO_OUTPUT_BITRATE / 1000}k " +
+                    "-c:a aac -b:a ${AUDIO_OUTPUT_BITRATE / 1000}k ${quote(outputFile.absolutePath)}"
+                Log.i(NAME, "ffmpeg fallback $command")
+                val totalFrames = if (converterProgress == null) 0 else getTotalFrames(filePath)
+                if (!runFfmpeg(command, totalFrames, converterProgress, "Converting", outputFile)) {
+                    return@withWorkspace false
+                }
             }
             Log.i(NAME, "Old size $sourceSize, new size ${outputFile.length()}")
             if (outputFile.length() >= sourceSize) {
@@ -336,7 +356,7 @@ class AnimatedImageConverter(private val applicationContext: Context) {
         targetFile: String,
         converterProgress: ConverterProgress?
     ): Boolean {
-        val command = "-i ${quote(filePath)} ${quote(targetFile)}"
+        val command = "${videoDecodeOptions(filePath)}-i ${quote(filePath)} ${quote(targetFile)}"
         Log.i(NAME, "ffmpeg $command")
         val totalFrames = if (converterProgress == null) 0 else getTotalFrames(filePath)
         return execFfmpegWithProgress(command, totalFrames, converterProgress, "Converting") &&
@@ -433,9 +453,31 @@ class AnimatedImageConverter(private val applicationContext: Context) {
         if (targetFile.exists()) {
             return true
         }
-        return convertToTarget(filePath, targetFile, "mp4", converterProgress) { outputFile ->
-            "-i ${quote(filePath)} -movflags +faststart -vcodec h264_mediacodec " +
-                "-pix_fmt yuv420p -vf \"scale=trunc(iw/2)*2:trunc(ih/2)*2\" ${quote(outputFile.absolutePath)}"
+        return withWorkspace { workspace ->
+            val outputFile = workspace.resolve("output.mp4")
+            if (!media3VideoTranscoder.transcode(
+                    inputFile = File(filePath),
+                    outputFile = outputFile,
+                    converterProgress = converterProgress
+                )
+            ) {
+                Log.w(NAME, "Media3 video conversion failed; retrying with FFmpeg")
+                outputFile.delete()
+                val command = "${videoDecodeOptions(filePath)}-i ${quote(filePath)} -movflags +faststart " +
+                    "-vcodec h264_mediacodec -pix_fmt yuv420p " +
+                    "-vf \"scale=trunc(iw/2)*2:trunc(ih/2)*2\" ${quote(outputFile.absolutePath)}"
+                Log.i(NAME, "ffmpeg fallback $command")
+                val totalFrames = if (converterProgress == null) 0 else getTotalFrames(filePath)
+                if (!runFfmpeg(command, totalFrames, converterProgress, "Converting", outputFile)) {
+                    return@withWorkspace false
+                }
+            }
+            publishCompletedFile(
+                outputFile,
+                targetFile,
+                replace = false,
+                lastModified = File(filePath).lastModified()
+            )
         }
     }
 
@@ -445,7 +487,7 @@ class AnimatedImageConverter(private val applicationContext: Context) {
             return true
         }
         return convertToTarget(filePath, targetFile, "webp", converterProgress) { outputFile ->
-            "-i ${quote(filePath)} -vcodec webp -loop 0 -pix_fmt yuva420p " +
+            "${videoDecodeOptions(filePath)}-i ${quote(filePath)} -vcodec webp -loop 0 -pix_fmt yuva420p " +
                 "-vf \"scale=trunc(iw/2)*2:trunc(ih/2)*2\" ${quote(outputFile.absolutePath)}"
         }
     }
@@ -589,6 +631,10 @@ class AnimatedImageConverter(private val applicationContext: Context) {
 
     private fun quote(value: String): String =
         "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+
+    /** Ask FFmpeg to decode supported video codecs with Android MediaCodec when available. */
+    private fun videoDecodeOptions(filePath: String): String =
+        if (filePath.fileExtension() in VIDEO_FILE_EXTENSIONS) "-hwaccel mediacodec " else ""
 
     private fun escapeConcatPath(value: String): String =
         value.replace("\\", "\\\\").replace("'", "'\\''")
